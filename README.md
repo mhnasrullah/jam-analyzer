@@ -20,6 +20,19 @@ Ambil data rekaman bug dari Jam.dev, lalu (opsional) minta Claude atau Codex men
 ./jam-report.sh https://jam.dev/c/<id> --engine codex     # Codex
 ./jam-report.sh https://jam.dev/c/<id> --model <nama>
 ```
+
+Pilih kode yang dibaca:
+```bash
+# branch lokal
+./jam-report.sh <url> --ref feat/xxx
+# branch remote (di-fetch dulu)
+./jam-report.sh <url> --ref remotes/origin/feat/xxx
+# repo sendiri, full path, ref per repo (bisa diulang)
+./jam-report.sh <url> --repo /home/me/Project/his-backend=feat/xxx --repo /home/me/Project/his-frontend
+```
+- `--ref` berlaku untuk semua repo. Repo yang tidak punya ref itu pakai `JAM_REF` (dengan pemberitahuan). Kalau tidak ada di repo mana pun, script berhenti.
+- `--repo` menggantikan daftar repo default. `=<ref>` hanya untuk repo itu.
+- Ref lokal dibaca dari commit terakhir; perubahan yang belum di-commit tidak ikut.
 Hasil: `reports/<id>-<engine>-<waktu>.md`. Jalankan satu per satu, karena run paralel bisa bentrok saat `git fetch`.
 
 ### Ambil data saja (tanpa AI)
@@ -32,7 +45,7 @@ Hasil: `reports/<id>-<engine>-<waktu>.md`. Jalankan satu per satu, karena run pa
 |---|---|---|
 | `JAM_ENGINE` | `claude` | engine default |
 | `JAM_REPOS` | `his-frontend`, `his-backend`, `his-go-modules` di `~/Project` | path repo, dipisah spasi |
-| `JAM_REF` | `origin/staging` | ref git yang dibaca |
+| `JAM_REF` | `origin/staging` | ref default |
 | `JAM_KEEP` | kosong | `1` = simpan folder kerja sementara |
 
 Kode dibaca dari snapshot `JAM_REF`. Branch dan file kerja tidak diubah.
