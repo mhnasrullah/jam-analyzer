@@ -1,0 +1,6 @@
+node_modules
+reports
+
+# raw Jam data: may contain request bodies and patient details
+raw/
+node_modules/
