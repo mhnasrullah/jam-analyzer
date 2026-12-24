@@ -2,11 +2,17 @@
 # jam-report.sh — extract a Jam, let Claude or Codex analyse it, save a Markdown report.
 #
 #   jam-report.sh <jam-url> [--engine claude|codex] [--model <name>]
+#                 [--ref <ref>] [--repo <path>[=<ref>]]...
+#
+#   --ref    local branch (feat/xxx), remotes/<remote>/<branch>, <remote>/<branch>, tag or sha.
+#            Repos that do not have it fall back to JAM_REF / origin/staging.
+#   --repo   full path of a repo to analyse; repeat for more than one. Replaces the
+#            default list. Add =<ref> to pick the ref of that repo only.
 #
 # Env (optional):
 #   JAM_ENGINE   default engine (claude)
 #   JAM_REPOS    space-separated repo paths to analyse
-#   JAM_REF      git ref to read from each repo (origin/staging)
+#   JAM_REF      default ref (origin/staging)
 #   JAM_KEEP=1   keep the working folder (copy of Jam data + code snapshot)
 #
 # Raw Jam data is always kept in raw/<id>-<time>/ next to this script (git-ignored).
@@ -15,16 +21,22 @@
 # The Jam data and the code the model reads are sent to Anthropic or OpenAI.
 set -euo pipefail
 
-usage() { echo "Usage: $0 <jam-url> [--engine claude|codex] [--model <name>]" >&2; exit 2; }
+usage() { echo "Usage: $0 <jam-url> [--engine claude|codex] [--model <name>] [--ref <ref>] [--repo <path>[=<ref>]]..." >&2; exit 2; }
 
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 ENGINE="${JAM_ENGINE:-claude}"
 MODEL=""
 JAM_URL=""
+REF_ARG=""
+REPO_ARGS=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --engine) ENGINE="${2:-}"; shift 2 || usage ;;
     --model) MODEL="${2:-}"; shift 2 || usage ;;
+    --ref) REF_ARG="${2:-}"; shift 2 || usage ;;
+    --ref=*) REF_ARG="${1#*=}"; shift ;;
+    --repo) [ -n "${2:-}" ] || usage; REPO_ARGS+=("$2"); shift 2 ;;
+    --repo=*) REPO_ARGS+=("${1#*=}"); shift ;;
     -*) usage ;;
     *) JAM_URL="$1"; shift ;;
   esac
@@ -35,8 +47,56 @@ case "$ENGINE" in claude|codex) ;; *) usage ;; esac
 command -v "$ENGINE" >/dev/null || { echo "ERROR: '$ENGINE' tidak ada di PATH" >&2; exit 1; }
 
 P="$HOME/Project"
-read -r -a REPOS <<<"${JAM_REPOS:-$P/his-frontend $P/his-backend $P/his-go-modules}"
-REF="${JAM_REF:-origin/staging}"
+if [ ${#REPO_ARGS[@]} -gt 0 ]; then
+  REPOS=("${REPO_ARGS[@]}")
+else
+  read -r -a REPOS <<<"${JAM_REPOS:-$P/his-frontend $P/his-backend $P/his-go-modules}"
+fi
+DEFAULT_REF="${JAM_REF:-origin/staging}"
+
+# Fetch the remote a ref points into; local branches, tags and shas need none.
+# Only remote refs are updated; the working tree and branches stay as they are.
+fetch_for() {
+  local repo="$1" ref="${2#refs/}" remote
+  ref="${ref#remotes/}"
+  remote="${ref%%/*}"
+  git -C "$repo" remote | grep -qxF -- "$remote" || return 0
+  git -C "$repo" fetch -q "$remote" || echo "  ! fetch $remote gagal untuk $(basename "$repo"), pakai ref lokal"
+}
+resolve() { git -C "$1" rev-parse --verify -q --end-of-options "$2^{commit}"; }
+
+# Resolve every repo and ref first, so a typo fails before anything is downloaded.
+echo "== Cek repo dan ref"
+NAMES=() PATHS=() SHAS=() LABELS=()
+ref_found=0
+for spec in "${REPOS[@]}"; do
+  repo="${spec%%=*}" own=""
+  [ "$spec" != "$repo" ] && own="${spec#*=}"
+  repo="${repo/#\~/$HOME}"
+  git -C "$repo" rev-parse --git-dir >/dev/null 2>&1 || { echo "ERROR: bukan repo git: $repo" >&2; exit 1; }
+  repo="$(cd "$repo" && pwd)"
+  name="$(basename "$repo")"
+  ref="${own:-${REF_ARG:-$DEFAULT_REF}}"
+  fetch_for "$repo" "$ref"
+  if sha="$(resolve "$repo" "$ref")"; then
+    if [ -z "$own" ] && [ -n "$REF_ARG" ]; then ref_found=1; fi
+  elif [ -z "$own" ] && [ -n "$REF_ARG" ]; then
+    echo "  ! $name tidak punya '$ref', pakai $DEFAULT_REF"
+    ref="$DEFAULT_REF"
+    fetch_for "$repo" "$ref"
+    sha="$(resolve "$repo" "$ref")" || { echo "ERROR: $name tidak punya '$ref'" >&2; exit 1; }
+  else
+    echo "ERROR: $name tidak punya '$ref'" >&2
+    exit 1
+  fi
+  [[ " ${NAMES[*]} " == *" $name "* ]] && name="$name-${#NAMES[@]}"
+  NAMES+=("$name") PATHS+=("$repo") SHAS+=("$sha") LABELS+=("$ref")
+  echo "  $name: $ref @ ${sha:0:9}"
+done
+# --ref that matches no repo at all is a typo, not something to fall back from.
+if [ -n "$REF_ARG" ] && [ "$ref_found" = 0 ]; then
+  for spec in "${REPOS[@]}"; do [[ "$spec" == *=* ]] || { echo "ERROR: ref '$REF_ARG' tidak ada di repo mana pun" >&2; exit 1; }; done
+fi
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/jam-report.XXXXXX")"
 cleanup() { if [ "${JAM_KEEP:-}" = 1 ]; then echo "Folder kerja: $WORK"; else rm -rf "$WORK"; fi; }
@@ -49,17 +109,12 @@ RAW="$SCRIPT_DIR/raw/${JAM_ID:0:8}-$(date +%Y%m%d-%H%M%S)"
 cp -r "$RAW" "$WORK/data"
 echo "Data mentah: $RAW"
 
-echo "== 2/3 Snapshot kode ($REF)"
+echo "== 2/3 Snapshot kode"
 VERSIONS=""
-for repo in "${REPOS[@]}"; do
-  name="$(basename "$repo")"
-  # Only remote refs are updated; the working tree and branches stay as they are.
-  git -C "$repo" fetch -q origin || echo "  ! fetch gagal untuk $name, pakai ref lokal"
-  sha="$(git -C "$repo" rev-parse --short "$REF^{commit}")"
-  mkdir -p "$WORK/code/$name"
-  git -C "$repo" archive "$REF" | tar -x -C "$WORK/code/$name"
-  VERSIONS+="- $name: \`$REF\` @ \`$sha\`"$'\n'
-  echo "  $name @ $sha"
+for i in "${!NAMES[@]}"; do
+  mkdir -p "$WORK/code/${NAMES[$i]}"
+  git -C "${PATHS[$i]}" archive "${SHAS[$i]}" | tar -x -C "$WORK/code/${NAMES[$i]}"
+  VERSIONS+="- ${NAMES[$i]}: \`${LABELS[$i]}\` @ \`${SHAS[$i]:0:9}\`"$'\n'
 done
 
 PROMPT="Kamu menganalisis satu rekaman bug Jam.dev untuk tim HIS. Tulis dalam Bahasa Indonesia.
